@@ -10,7 +10,9 @@ import {
   buildClassOfMarketCompanyTotals,
   finalizeClassOfMarketCompanyTotals,
   TA_METRIC_ORDER,
-  buildProjectionRows,
+  buildSeasonalProjection,
+  combineOutletProjections,
+  PROJECTION_METHOD_LABELS,
   buildCumulativeGrowthRowsHSD,
   buildCumulativeGrowthRowsMS,
   buildIOCLossTradingAreaRows,
@@ -53,7 +55,7 @@ const ANALYSIS_TABS = [
   { index: 10, label: "Projection", title: "Next month sales and market share projection", tone: "violet" },
   { index: 11, label: "Commissioning", title: "Commissioned outlets and sales starts by financial year", tone: "cyan" },
 ];
-const HIDDEN_ANALYSIS_TABS = new Set([10, 11]);
+const HIDDEN_ANALYSIS_TABS = new Set([11]);
 
 /* ---------- global styles to ensure full-height map and tooltip layout ---------- */
 
@@ -280,8 +282,12 @@ function normalizeOutletId(value, fallback = "") {
 }
 
 function normalizeStationRow(r, i = 0) {
-  const msRaw = (r.ms ?? "").toString().trim();
-  const hsdRaw = (r.hsd ?? "").toString().trim();
+  const salesAvailable = r.salesAvailable ?? Object.fromEntries(
+    ["ms", "hsd", "ms_ly", "hsd_ly"].map((key) => {
+      const value = String(r[key] ?? "").trim();
+      return [key, value !== "" && Number.isFinite(Number(value)) && Number(value) >= 0];
+    })
+  );
   const classOfMarket = (
     r.class_of_market ||
     r.classOfMarket ||
@@ -299,7 +305,8 @@ function normalizeStationRow(r, i = 0) {
     class_of_market: classOfMarket,
     lat: r.lat,
     lng: r.lng,
-    hasCurrentValue: msRaw !== "" || hsdRaw !== "",
+    salesAvailable,
+    hasCurrentValue: salesAvailable.ms || salesAvailable.hsd,
     ms: Number(r.ms || 0),
     ms_ly: Number(r.ms_ly || 0),
     hsd: Number(r.hsd || 0),
@@ -622,7 +629,7 @@ function MarketShareTable({ rows, label }) {
   );
 }
 
-function ProjectionTable({ rows, label, targetMonth }) {
+function ProjectionTable({ rows, label }) {
   const textCell = { padding: "8px 6px", textAlign: "left" };
   const numberCell = { padding: "8px 6px", textAlign: "right", whiteSpace: "nowrap" };
   return (
@@ -640,40 +647,36 @@ function ProjectionTable({ rows, label, targetMonth }) {
               <th style={numberCell}>LY share</th>
               <th style={numberCell}>Projected CY share</th>
               <th style={numberCell}>Projected change</th>
-              <th style={textCell}>Confidence</th>
             </tr>
           </thead>
           <AnimatedTableBody rows={rows}>
             {(!rows || rows.length === 0) ? (
-              <tr><td colSpan={9} style={{ padding: 16, color: "#64748B" }}>No projection data.</td></tr>
+              <tr><td colSpan={8} style={{ padding: 16, color: "#64748B" }}>No projection data.</td></tr>
             ) : rows.map((r, index) => (
               <tr key={index} style={{ borderTop: "1px solid #F1F5F9", fontWeight: r.isTotal ? 700 : 400, background: r.isTotal ? "rgba(248,250,252,0.8)" : "transparent" }}>
                 <td style={textCell}>{r.company}</td>
-                <td style={{ ...numberCell, fontWeight: 700 }}>{formatRoundedNumber(r.last)}</td>
+                <td style={{ ...numberCell, fontWeight: 700 }}>{r.last == null ? "—" : formatRoundedNumber(r.last)}</td>
                 <td style={{ ...numberCell, fontWeight: 700 }}>{formatRoundedNumber(r.projected)}</td>
                 <td style={{
                   ...numberCell,
                   background: (r.projectedGrowth || 0) >= 0 ? "#ECFDF5" : "#FEF2F2",
                   color: (r.projectedGrowth || 0) >= 0 ? "#064E3B" : "#7F1D1D",
                   fontWeight: 700
-                }}>{(r.projectedGrowth >= 0 ? "+" : "-") + formatRoundedNumber(Math.abs(Number(r.projectedGrowth || 0)))}</td>
+                }}>{r.projectedGrowth == null ? "—" : (r.projectedGrowth >= 0 ? "+" : "-") + formatRoundedNumber(Math.abs(r.projectedGrowth))}</td>
                 <td style={{
                   ...numberCell,
                   background: (r.projectedGrowthPct || 0) >= 0 ? "#ECFDF5" : "#FEF2F2",
                   color: (r.projectedGrowthPct || 0) >= 0 ? "#064E3B" : "#7F1D1D",
                   fontWeight: 700
-                }}>{Number(r.projectedGrowthPct || 0).toFixed(1)}%</td>
-                <td style={numberCell}>{Number(r.lastYearShare || 0).toFixed(2)}%</td>
-                <td style={numberCell}>{Number(r.projectedShare || 0).toFixed(2)}%</td>
+                }}>{r.projectedGrowthPct == null ? "—" : `${Math.round(r.projectedGrowthPct)}%`}</td>
+                <td style={numberCell}>{r.lastYearShare == null ? "—" : `${Math.round(r.lastYearShare)}%`}</td>
+                <td style={numberCell}>{r.projectedShare == null ? "—" : `${Math.round(r.projectedShare)}%`}</td>
                 <td style={{
                   ...numberCell,
                   background: (r.projectedShareChange || 0) >= 0 ? "#ECFDF5" : "#FEE2E2",
                   color: (r.projectedShareChange || 0) >= 0 ? "#064E3B" : "#7F1D1D",
                   fontWeight: 700
-                }}>{(r.projectedShareChange >= 0 ? "+" : "") + Number(r.projectedShareChange || 0).toFixed(2)} pp</td>
-                <td style={{ ...textCell, color: r.confidence === "High" ? "#166534" : r.confidence === "Medium" ? "#92400E" : "#64748B", fontWeight: 700 }}>
-                  {r.confidence}
-                </td>
+                }}>{r.projectedShareChange == null ? "—" : `${Math.round(r.projectedShareChange)} pp`}</td>
               </tr>
             ))}
           </AnimatedTableBody>
@@ -683,12 +686,7 @@ function ProjectionTable({ rows, label, targetMonth }) {
   );
 }
 
-function ProjectionMethodologyNote({ latestMonth, targetMonth }) {
-  const [targetYearRaw] = (targetMonth || "").split("-");
-  const targetYear = Number(targetYearRaw);
-  const targetMonthLastYearLabel = targetYear
-    ? `${formatMonth(targetMonth).replace(/\s+\d{4}$/, "")} ${targetYear - 1}`
-    : "the same month last year";
+function ProjectionMethodologyNote({ latestMonth, method }) {
   return (
     <div style={{
       marginTop: 14,
@@ -700,15 +698,39 @@ function ProjectionMethodologyNote({ latestMonth, targetMonth }) {
       fontSize: 13,
       lineHeight: 1.5,
     }}>
-      Projection for <strong>{formatMonth(targetMonth)}</strong> is estimated outlet by outlet using the target month last year as the seasonal base,
-      then adjusted using the latest actual trend through <strong>{formatMonth(latestMonth)}</strong>, outlet-level year-on-year movement, and company-level
-      momentum. That makes the forecast anchor to actual <strong>{targetMonthLastYearLabel}</strong> sales where available instead of extrapolating
-      only from recent months. The table compares projected <strong>{formatMonth(targetMonth)}</strong> directly against actual <strong>{targetMonthLastYearLabel}</strong> sales and share.
-      Company sales and market share are then computed by summing the projected outlet sales. If a company's
-      projected one-month market share move is unusually large or outruns its current aggregate trend, the forecast is automatically damped and the
-      confidence is reduced. Confidence reflects how much history exists for that outlet set and how stable the recent sales pattern has been through
-      <strong> {formatMonth(latestMonth)}</strong>.
+      {method === "plain"
+        ? "Each outlet uses its average recorded sales from the last three months. This method had the lowest outlet-level error in the April–November 2026 backtest."
+        : "The same month’s LY sales are adjusted by the outlet’s growth across at least two matched recent months, with the adjustment limited to ±50%. Without a positive LY baseline, recent sales are adjusted using comparable outlets’ seasonal patterns where available."}
+      {" "}Full-month estimate using data through <strong>{formatMonth(latestMonth)}</strong>. LY shares use the forecast outlet set with available LY sales.
     </div>
+  );
+}
+
+function OutletProjectionTable({ msRows, hsdRows }) {
+  const rows = combineOutletProjections(msRows, hsdRows);
+  const sales = (value) => value == null ? "—" : formatRoundedNumber(value);
+  if (!rows.length) return null;
+  return (
+    <details style={{ marginTop: 16 }}>
+      <summary>RO-wise projection ({rows.length} outlets)</summary>
+      <div style={{ overflowX: "auto" }}>
+        <table style={{ width: "100%" }}>
+          <thead><tr>
+            {["Outlet", "Company", "Trading area", "MS LY", "MS forecast", "MS basis", "HSD LY", "HSD forecast", "HSD basis"]
+              .map((label) => <th key={label} scope="col">{label}</th>)}
+          </tr></thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id}>
+                <td>{row.name}</td><td>{row.company}</td><td>{row.area}</td>
+                <td>{sales(row.ms?.last)}</td><td>{sales(row.ms?.projected)}</td><td>{row.ms?.basis ?? "—"}</td>
+                <td>{sales(row.hsd?.last)}</td><td>{sales(row.hsd?.projected)}</td><td>{row.hsd?.basis ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
   );
 }
 
@@ -1245,6 +1267,7 @@ const [latestMonth, setLatestMonth] = useState(() => {
   const [pageIndex, setPageIndex] = useState(0);
   const [iocLossRankBy, setIocLossRankBy] = useState("share");
   const [marketShareScope, setMarketShareScope] = useState("industry");
+  const [projectionMethod, setProjectionMethod] = useState("plain");
   const [classMixVolumeMode, setClassMixVolumeMode] = useState("month");
   const [classOfMarketFilter, setClassOfMarketFilter] = useState("all");
   const [growthCompanyFilter, setGrowthCompanyFilter] = useState("all");
@@ -1256,7 +1279,12 @@ const [latestMonth, setLatestMonth] = useState(() => {
     if (isExportingAnalysis) return;
     setIsExportingAnalysis(true);
     try {
-      await downloadAnalysisWorkbook({ stations, month: latestMonth });
+      await downloadAnalysisWorkbook({
+        stations,
+        month: latestMonth,
+        projectionMethod,
+        projectionScope: marketShareScope,
+      });
     } catch (error) {
       console.error("analysis export error", error);
       window.alert(error?.message || "The Excel analysis could not be prepared. Please try again.");
@@ -2565,8 +2593,6 @@ onBlur={e => e.currentTarget.style.border = '1px solid transparent'}
             const hsdMonthly = marketShareRowsAllMonthly_HSD(stations, marketShareScope);
             const msCum      = marketShareRowsAllCumulative_MS(stations, startMonth, latestMonth, marketShareScope);
             const hsdCum     = marketShareRowsAllCumulative_HSD(stations, startMonth, latestMonth, marketShareScope);
-            const msProjection = buildProjectionRows(stations, "ms", latestMonth, marketShareScope, projectionMonth);
-            const hsdProjection = buildProjectionRows(stations, "hsd", latestMonth, marketShareScope, projectionMonth);
             const commissioningData = buildCommissioningData(stations, ["2024-25", "2025-26", "2026-27"]);
             const commissioningCompanyOptions = Array.from(
               new Set(
@@ -2775,24 +2801,33 @@ onBlur={e => e.currentTarget.style.border = '1px solid transparent'}
               );
             }
             if (pageIndex === 10) {
+              const msProjection = buildSeasonalProjection(stations, "ms", latestMonth, marketShareScope, projectionMethod);
+              const hsdProjection = buildSeasonalProjection(stations, "hsd", latestMonth, marketShareScope, projectionMethod);
               return (
                 <div style={{ marginTop: 14 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 8 }}>
                     <h3 style={{ margin: 0 }}>Projection</h3>
                     <MarketShareScopeSelector value={marketShareScope} onChange={setMarketShareScope} />
                   </div>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    Forecast method
+                    <select value={projectionMethod} onChange={(event) => setProjectionMethod(event.target.value)}>
+                      {Object.entries(PROJECTION_METHOD_LABELS).map(([method, label]) => (
+                        <option key={method} value={method}>{label}</option>
+                      ))}
+                    </select>
+                  </label>
                   <PageContextLine>{`${marketShareScope === "psu" ? "PSU" : "Industry"} • ${formatMonth(projectionMonth)} projected vs ${formatMonth(projectionMonth).replace(/\s+\d{4}$/, "")} ${Number((projectionMonth || "").split("-")[0] || 0) - 1}`}</PageContextLine>
                   <ProjectionTable
                     rows={msProjection.rows}
-                    targetMonth={msProjection.targetMonth}
                     label="MS Projection"
                   />
                   <ProjectionTable
                     rows={hsdProjection.rows}
-                    targetMonth={hsdProjection.targetMonth}
                     label="HSD Projection"
                   />
-                  <ProjectionMethodologyNote latestMonth={latestMonth} targetMonth={projectionMonth} />
+                  <OutletProjectionTable msRows={msProjection.outletRows} hsdRows={hsdProjection.outletRows} />
+                  <ProjectionMethodologyNote latestMonth={latestMonth} method={projectionMethod} />
                 </div>
               );
             }

@@ -596,6 +596,7 @@ function forecastOutletMetricForTarget(station, metric, latestMonth, targetMonth
 
 export function buildProjectionRows(stations, metric, latestMonth, scope = "industry", targetMonth = nextMonth(latestMonth)) {
   const byCompany = {};
+  const outletRows = [];
   let totalCurrent = 0;
   let totalLastYear = 0;
   let totalProjected = 0;
@@ -607,6 +608,7 @@ export function buildProjectionRows(stations, metric, latestMonth, scope = "indu
     if (scope === "psu" && !PSU_COMPANIES.has(company)) return;
 
     const forecast = forecastOutletMetricForTarget(station, metric, latestMonth, targetMonth, projectionContext);
+    outletRows.push({ id: station.id, projected: forecast.projected });
     const targetRow = (station?.rows || []).find((row) => (row.month || "").toString().trim() === targetMonth) || null;
     const lastYear = targetRow ? Number(targetRow[`${metric}_ly`] || 0) : 0;
     if (!byCompany[company]) {
@@ -722,7 +724,126 @@ export function buildProjectionRows(stations, metric, latestMonth, scope = "indu
   return {
     rows,
     targetMonth,
+    outletRows,
   };
+}
+
+function salesValue(row, key) {
+  if (!row || row.salesAvailable?.[key] === false) return null;
+  const value = row[key];
+  return value != null && String(value).trim() !== "" && Number.isFinite(Number(value)) && Number(value) >= 0
+    ? Number(value)
+    : null;
+}
+
+export function buildSeasonalProjection(stations, metric, latestMonth, scope = "industry", method = "plain") {
+  const target = monthToken(latestMonth) + 1;
+  const targetMonth = monthFromToken(target);
+  const priorYearMonth = monthFromToken(target - 12);
+  const recentMonths = [3, 2, 1].map((offset) => target - offset);
+  const peers = new Map();
+  const inputs = stations.flatMap((station) => {
+    const history = new Map((station.rows || []).filter((row) => monthToken(row.month) < target).map((row) => [row.month, row]));
+    const recent = recentMonths.map((month) => salesValue(history.get(monthFromToken(month)), metric));
+    if (recent.every((value) => value === null)) return [];
+    const prior = recentMonths.map((month) => {
+      const currentRow = history.get(monthFromToken(month));
+      return salesValue(history.get(monthFromToken(month - 12)), metric) ?? salesValue(currentRow, `${metric}_ly`);
+    });
+    const available = recent.filter((value) => value !== null);
+    const level = available.reduce((sum, value) => sum + value, 0) / available.length;
+    const last = salesValue(history.get(priorYearMonth), metric)
+      ?? salesValue(station.rows?.find((row) => row.month === targetMonth), `${metric}_ly`);
+    const matched = recent.flatMap((value, index) => value !== null && prior[index] !== null ? [[value, prior[index]]] : []);
+    const base = matched.reduce((sum, pair) => sum + pair[1], 0);
+    const hasGrowthBase = matched.length >= 2 && base > 0;
+    const growthFactor = hasGrowthBase
+      ? bounded(matched.reduce((sum, pair) => sum + pair[0], 0) / base, 0.5, 1.5)
+      : 1;
+    const metadata = [...history.values()].sort((a, b) => b.month.localeCompare(a.month))[0];
+    const company = (metadata.company || station.company || "").trim().toUpperCase();
+    if (!company) return [];
+    const area = metadata.trading_area || station.trading_area || "";
+    const marketClass = metadata.class_of_market || station.class_of_market || "";
+    const peerKeys = [
+      area && `area:${area.trim().toLowerCase()}`,
+      marketClass && marketClass !== "#N/A" && `class:${marketClass.trim().toUpperCase()}`,
+      "industry",
+    ].filter(Boolean);
+    const priorSum = prior.reduce((sum, value) => sum + (value ?? 0), 0);
+    if (last > 0 && prior.every((value) => value !== null) && priorSum > 0) {
+      for (const key of peerKeys) {
+        const peer = peers.get(key) || { count: 0, last: 0, average: 0 };
+        peer.count += 1;
+        peer.last += last;
+        peer.average += priorSum / 3;
+        peers.set(key, peer);
+      }
+    }
+    return [{ station, company, area, level, last, growthFactor, hasGrowthBase, peerKeys }];
+  });
+
+  const outletRows = inputs.filter(({ company }) => scope !== "psu" || PSU_COMPANIES.has(company)).map((input) => {
+    const { station, company, area, level, last, growthFactor, hasGrowthBase, peerKeys } = input;
+    const peer = peerKeys.map((key) => peers.get(key)).find((group) => group?.count >= 3);
+    const fallback = level * (peer && method !== "plain" ? bounded(peer.last / peer.average, 0.7, 1.3) : 1);
+    let projected = fallback;
+    let basis = peer && method !== "plain" ? "Recent sales × peer seasonality" : "Recent sales";
+    if (last > 0) {
+      if (method === "seasonal") {
+        projected = last;
+        basis = "Same month LY";
+      } else if (method !== "recent" && method !== "plain") {
+        projected = last * growthFactor;
+        basis = hasGrowthBase ? "Same month LY × recent YoY" : "Same month LY";
+        if (method === "blend") {
+          projected = (projected + fallback) / 2;
+          basis = "Seasonal forecast + recent sales";
+        }
+      }
+    }
+    // Round before aggregation so outlet forecasts add up to the company totals.
+    return { id: station.id, name: station.name, company, area, last, projected: Math.ceil(projected), basis };
+  });
+
+  const totals = { company: "Total", last: null, projected: 0, isTotal: true };
+  const companies = new Map();
+  for (const outlet of outletRows) {
+    const row = companies.get(outlet.company) || { company: outlet.company, last: null, projected: 0 };
+    if (outlet.last !== null) {
+      row.last = (row.last ?? 0) + outlet.last;
+      totals.last = (totals.last ?? 0) + outlet.last;
+    }
+    row.projected += outlet.projected;
+    totals.projected += outlet.projected;
+    companies.set(outlet.company, row);
+  }
+  const rows = [...companies.values()].sort((a, b) => b.projected - a.projected);
+  if (rows.length) rows.push(totals);
+  for (const row of rows) {
+    row.projectedGrowth = row.last === null ? null : row.projected - row.last;
+    row.projectedGrowthPct = row.last > 0 ? row.projectedGrowth / row.last * 100 : null;
+    row.lastYearShare = totals.last > 0 && row.last !== null ? row.last / totals.last * 100 : null;
+    row.projectedShare = totals.projected > 0 ? row.projected / totals.projected * 100 : null;
+    row.projectedShareChange = row.lastYearShare === null || row.projectedShare === null
+      ? null : row.projectedShare - row.lastYearShare;
+  }
+  return { rows, outletRows, targetMonth };
+}
+
+export const PROJECTION_METHOD_LABELS = {
+  plain: "Recent 3-month average",
+  growth: "LY adjusted by recent growth",
+};
+
+export function combineOutletProjections(msRows, hsdRows) {
+  const byOutlet = new Map();
+  for (const row of msRows) byOutlet.set(row.id, { id: row.id, name: row.name, company: row.company, area: row.area, ms: row });
+  for (const row of hsdRows) {
+    const outlet = byOutlet.get(row.id) ?? { id: row.id, name: row.name, company: row.company, area: row.area };
+    byOutlet.set(row.id, { ...outlet, hsd: row });
+  }
+  return [...byOutlet.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function rowHasPositiveSales(row) {

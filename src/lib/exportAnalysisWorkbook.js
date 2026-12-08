@@ -1,9 +1,12 @@
 import {
   buildIOCLossTradingAreaRows,
+  buildSeasonalProjection,
   calcGrowth,
+  combineOutletProjections,
   formatMonth,
   marketShareRowsAllMonthly_HSD,
   marketShareRowsAllMonthly_MS,
+  PROJECTION_METHOD_LABELS,
 } from "./analytics.js";
 
 const COLORS = {
@@ -696,7 +699,74 @@ function addTradingAreaLinks(losingSheet, anchorByArea) {
   }
 }
 
-export async function buildAnalysisWorkbook({ stations = [], month, generatedAt = new Date() }) {
+function addProjectionSheets(workbook, stations, month, scope, method) {
+  const ms = buildSeasonalProjection(stations, "ms", month, scope, method);
+  const hsd = buildSeasonalProjection(stations, "hsd", month, scope, method);
+  const subtitle = `${formatMonth(ms.targetMonth)} full-month forecast. Data through ${formatMonth(month)}. ${scope === "psu" ? "PSU" : "Industry"}. ${PROJECTION_METHOD_LABELS[method]}.`;
+  const summary = workbook.addWorksheet("Projection");
+  applySheetDefaults(summary, [10, 18, 14, 15, 15, 13, 13, 16, 17]);
+  addSheetHeading(summary, "Company Sales and Market Share Projection", subtitle, "I");
+  const summaryHeader = summary.getRow(4);
+  summaryHeader.values = ["Fuel", "Company", "LY Sales", "Projected CY Sales", "Volume Change", "Growth %", "LY Share", "Projected CY Share", "Share Change (pp)"];
+  styleHeaderRow(summaryHeader);
+
+  for (const [fuel, result] of [["MS", ms], ["HSD", hsd]]) {
+    for (const row of result.rows) {
+      summary.addRow([
+        fuel, row.company, row.last, row.projected, row.projectedGrowth,
+        row.projectedGrowthPct == null ? null : row.projectedGrowthPct / 100,
+        row.lastYearShare == null ? null : row.lastYearShare / 100,
+        row.projectedShare == null ? null : row.projectedShare / 100,
+        row.projectedShareChange,
+      ]);
+    }
+  }
+  styleDataRange(summary, 5, summary.rowCount, 9);
+  for (let row = 5; row <= summary.rowCount; row += 1) {
+    summary.getCell(row, 2).alignment = { vertical: "middle", horizontal: "left" };
+    for (const column of [3, 4, 5]) summary.getCell(row, column).numFmt = "#,##0";
+    for (const column of [6, 7, 8]) summary.getCell(row, column).numFmt = "0%";
+    summary.getCell(row, 9).numFmt = '0 "pp"';
+    if (summary.getCell(row, 2).value === "Total") {
+      summary.getRow(row).eachCell((cell) => {
+        cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.paleBlue } };
+        cell.font = { ...cell.font, bold: true };
+      });
+    }
+  }
+
+  const detail = workbook.addWorksheet("RO-wise Projection");
+  applySheetDefaults(detail, [38, 13, 29, 13, 15, 35, 13, 15, 35]);
+  addSheetHeading(detail, "RO-wise Sales Projection", subtitle, "I");
+  const detailHeader = detail.getRow(4);
+  detailHeader.values = ["Outlet", "Company", "Trading Area", "MS LY", "MS Forecast", "MS Basis", "HSD LY", "HSD Forecast", "HSD Basis"];
+  styleHeaderRow(detailHeader);
+  const outlets = combineOutletProjections(ms.outletRows, hsd.outletRows);
+  for (const row of outlets) {
+    detail.addRow([
+      row.name, row.company, row.area,
+      row.ms?.last ?? null, row.ms?.projected ?? null, row.ms?.basis ?? null,
+      row.hsd?.last ?? null, row.hsd?.projected ?? null, row.hsd?.basis ?? null,
+    ]);
+  }
+  styleDataRange(detail, 5, detail.rowCount, 9);
+  for (let row = 5; row <= detail.rowCount; row += 1) {
+    for (const column of [1, 2, 3, 6, 9]) {
+      detail.getCell(row, column).alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+    }
+    for (const column of [4, 5, 7, 8]) detail.getCell(row, column).numFmt = "#,##0";
+    detail.getRow(row).height = 32;
+  }
+  if (outlets.length) {
+    detail.autoFilter = `A4:I${detail.rowCount}`;
+  } else {
+    for (const sheet of [summary, detail]) sheet.getCell("A5").value = "No eligible outlet sales in the last three months.";
+  }
+}
+
+export async function buildAnalysisWorkbook({
+  stations = [], month, generatedAt = new Date(), projectionScope = "industry", projectionMethod = "plain",
+}) {
   if (!month) throw new Error("Select a month before downloading the analysis.");
   const activeStations = (stations || []).filter(
     (station) => station.hasMonthData && (!station.month || station.month === month)
@@ -727,6 +797,8 @@ export async function buildAnalysisWorkbook({ stations = [], month, generatedAt 
     [...losingAreas.volumeLossRows, ...losingAreas.shareLossRows]
   );
   addTradingAreaLinks(losingAreas.sheet, tradingAreaAnalysis.anchorByArea);
+  // Keep the full outlet history, including outlets with sales only in earlier months.
+  addProjectionSheets(workbook, stations, month, projectionScope, projectionMethod);
 
   workbook.eachSheet((sheet) => {
     sheet.headerFooter.oddFooter = `Page &P of &N | ${formatMonth(month)}`;

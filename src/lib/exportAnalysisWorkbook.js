@@ -724,9 +724,11 @@ function addProjectionSheets(workbook, stations, month, scope, method) {
   styleDataRange(summary, 5, summary.rowCount, 9);
   for (let row = 5; row <= summary.rowCount; row += 1) {
     summary.getCell(row, 2).alignment = { vertical: "middle", horizontal: "left" };
-    for (const column of [3, 4, 5]) summary.getCell(row, column).numFmt = "#,##0";
-    for (const column of [6, 7, 8]) summary.getCell(row, column).numFmt = "0%";
-    summary.getCell(row, 9).numFmt = '0 "pp"';
+    for (const column of [3, 5]) summary.getCell(row, column).numFmt = "#,##0.0";
+    summary.getCell(row, 4).numFmt = "#,##0";
+    summary.getCell(row, 6).numFmt = "0.0%";
+    for (const column of [7, 8]) summary.getCell(row, column).numFmt = "0.00%";
+    summary.getCell(row, 9).numFmt = '0.00 "pp"';
     if (summary.getCell(row, 2).value === "Total") {
       summary.getRow(row).eachCell((cell) => {
         cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: COLORS.paleBlue } };
@@ -754,7 +756,8 @@ function addProjectionSheets(workbook, stations, month, scope, method) {
     for (const column of [1, 2, 3, 6, 9]) {
       detail.getCell(row, column).alignment = { vertical: "middle", horizontal: "left", wrapText: true };
     }
-    for (const column of [4, 5, 7, 8]) detail.getCell(row, column).numFmt = "#,##0";
+    for (const column of [4, 7]) detail.getCell(row, column).numFmt = "#,##0.0";
+    for (const column of [5, 8]) detail.getCell(row, column).numFmt = "#,##0";
     detail.getRow(row).height = 32;
   }
   if (outlets.length) {

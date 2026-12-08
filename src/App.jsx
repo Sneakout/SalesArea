@@ -668,15 +668,15 @@ function ProjectionTable({ rows, label }) {
                   background: (r.projectedGrowthPct || 0) >= 0 ? "#ECFDF5" : "#FEF2F2",
                   color: (r.projectedGrowthPct || 0) >= 0 ? "#064E3B" : "#7F1D1D",
                   fontWeight: 700
-                }}>{r.projectedGrowthPct == null ? "—" : `${Math.round(r.projectedGrowthPct)}%`}</td>
-                <td style={numberCell}>{r.lastYearShare == null ? "—" : `${Math.round(r.lastYearShare)}%`}</td>
-                <td style={numberCell}>{r.projectedShare == null ? "—" : `${Math.round(r.projectedShare)}%`}</td>
+                }}>{r.projectedGrowthPct == null ? "—" : `${r.projectedGrowthPct.toFixed(1)}%`}</td>
+                <td style={numberCell}>{r.lastYearShare == null ? "—" : `${r.lastYearShare.toFixed(2)}%`}</td>
+                <td style={numberCell}>{r.projectedShare == null ? "—" : `${r.projectedShare.toFixed(2)}%`}</td>
                 <td style={{
                   ...numberCell,
                   background: (r.projectedShareChange || 0) >= 0 ? "#ECFDF5" : "#FEE2E2",
                   color: (r.projectedShareChange || 0) >= 0 ? "#064E3B" : "#7F1D1D",
                   fontWeight: 700
-                }}>{r.projectedShareChange == null ? "—" : `${Math.round(r.projectedShareChange)} pp`}</td>
+                }}>{r.projectedShareChange == null ? "—" : `${r.projectedShareChange >= 0 ? "+" : ""}${r.projectedShareChange.toFixed(2)} pp`}</td>
               </tr>
             ))}
           </AnimatedTableBody>
